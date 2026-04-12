@@ -1,0 +1,55 @@
+# Demand Forecasting and Inventory Optimization — default configuration
+# All paths are relative to the project root unless absolute.
+
+project:
+  root: null  # null = auto-detect from package
+  random_seed: 42
+
+data:
+  raw_csv: data/raw/demand_weekly.csv
+  encoding: utf-8
+  series_id_col: STORE_SKU
+  date_col: DATE
+  target_col: UNITS
+  freq: W-MON
+  min_obs_per_series: 52
+
+splits:
+  # Global calendar cutoffs (inclusive train, exclusive test start for holdout)
+  train_frac: 0.70
+  val_frac: 0.15
+  # If non-null, overrides fractions (ISO date strings)
+  train_end_date: null
+  val_end_date: null
+
+forecasting:
+  horizon: 4
+  season_length: 4
+  cv_n_windows: 4
+  cv_step_size: 4
+  mstl_confidence_level: 90
+
+decision:
+  service_level_z: 1.65  # ~95% in-stock if normal (one-sided)
+  unit_holding_cost_per_week: 0.15
+  unit_stockout_cost: 8.0
+  starting_inventory_units: 120
+  default_order_quantity: null  # null = order up to target from ROP logic
+
+# Scenarios re-run the same policy comparison under longer replenishment delays.
+lead_time:
+  weeks_nominal: 2
+  scenarios:
+    nominal: 2
+    delayed_1w: 3
+    delayed_2w: 4
+
+simulation:
+  # Use holdout test weeks; cap for speed in demo
+  max_test_weeks: 24
+
+output:
+  metrics_path: data/processed/metrics_comparison.csv
+  decisions_path: data/processed/inventory_decisions.csv
+  impact_path: data/processed/business_impact.json
+  simulation_path: data/processed/simulation_summary.json

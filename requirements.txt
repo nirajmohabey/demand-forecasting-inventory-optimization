@@ -1,0 +1,4 @@
+numpy>=1.24.0,<3
+pandas>=2.0.0,<3
+PyYAML>=6.0.1
+statsforecast>=1.7.0,<2
