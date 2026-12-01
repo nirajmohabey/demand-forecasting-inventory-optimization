@@ -1,6 +1,6 @@
 # Demand Forecasting and Inventory Optimization
 
-**10-second read:** This is a **batch decision system** that goes from **weekly demand history** to **simulated inventory cost, stockouts, and service level**—then shows **whether a better forecast actually improves operations** (spoiler: not automatic).
+Use weekly demand to compare forecasts and reorder policies. The inventory simulation reports cost, stockouts, and service level for each policy.
 
 ---
 
