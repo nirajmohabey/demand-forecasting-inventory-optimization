@@ -12,7 +12,7 @@ def load_demand_csv(
     encoding: str = "utf-8",
     min_obs_per_series: int = 52,
 ) -> pd.DataFrame:
-    df = pd.read_csv(csv_path, encoding=encoding)
+    df = pd.read_csv(csv_path, encoding=encoding, dtype={series_id_col: str})
     if series_id_col not in df.columns or date_col not in df.columns:
         raise ValueError(
             f"CSV must contain {series_id_col!r} and {date_col!r}; got {list(df.columns)}"
