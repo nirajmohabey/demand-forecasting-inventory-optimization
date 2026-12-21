@@ -112,6 +112,7 @@ python -m src.cli
 - Input: `data/raw/demand_weekly.csv` (see `data/raw/README.md`). Missing file → **demo data** is generated.
 - Config: `configs/default.yaml` (splits, horizon, CV, costs, lead times, **z**).
 - Tests: `pip install pytest && pytest -q`
+- In decision and metric CSVs, a leading apostrophe marks text that begins with a spreadsheet operator, whitespace or control character. Source identifiers and numeric values remain unchanged during forecasting.
 
 ---
 

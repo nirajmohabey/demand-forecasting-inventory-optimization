@@ -22,6 +22,7 @@ from forecasting.runner import (
     run_cross_validation,
 )
 from src.config import load_config
+from src.csv_export import write_report
 from src.loader import load_demand_csv, temporal_split, train_validation_frame
 
 
@@ -82,7 +83,7 @@ def run_pipeline(config_path: str | Path | None = None) -> dict[str, Any]:
     metrics = compare_models(cv_df, "y", model_names())
     metrics_path = Path(cfg["output"]["metrics_path"])
     metrics_path.parent.mkdir(parents=True, exist_ok=True)
-    metrics.to_csv(metrics_path, index=False)
+    write_report(metrics, metrics_path)
 
     dec = cfg["decision"]
     z = float(dec["service_level_z"])
@@ -101,6 +102,9 @@ def run_pipeline(config_path: str | Path | None = None) -> dict[str, Any]:
         fc_mstl = fit_forecast_mstl_only(
             trainval, freq=freq, horizon=max(horizon, lt_nom), season_length=season
         )
+        # StatsForecast 1.x returns the series ID as the index by default.
+        if fc_mstl.index.name == "unique_id" and "unique_id" not in fc_mstl:
+            fc_mstl = fc_mstl.reset_index()
     except Exception:
         fc_mstl = None
 
@@ -230,7 +234,7 @@ def run_pipeline(config_path: str | Path | None = None) -> dict[str, Any]:
     treat_agg["mean_service_level"] = float(np.mean(treat_agg["mean_service_level"] or [0]))
 
     decisions_path = Path(cfg["output"]["decisions_path"])
-    pd.DataFrame(decision_rows).to_csv(decisions_path, index=False)
+    write_report(pd.DataFrame(decision_rows), decisions_path)
 
     impact = summarize_impact(
         {

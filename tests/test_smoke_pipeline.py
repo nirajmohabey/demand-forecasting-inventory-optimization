@@ -14,6 +14,7 @@ from src.pipeline import run_pipeline
 def test_pipeline_runs(tmp_path: Path) -> None:
     csv = tmp_path / "demand.csv"
     write_demo_demand_csv(csv, n_series=6, n_weeks=80, seed=1)
+    csv.write_text(csv.read_text(encoding="utf-8").replace("store_100_", "-store_100_"), encoding="utf-8")
 
     cfg_in = Path(__file__).resolve().parents[1] / "configs" / "default.yaml"
     cfg = yaml.safe_load(cfg_in.read_text(encoding="utf-8"))
@@ -32,3 +33,5 @@ def test_pipeline_runs(tmp_path: Path) -> None:
     assert "metrics" in out
     assert len(out["metrics"]) >= 3
     assert (tmp_path / "metrics.csv").exists()
+    assert "'-store_100_" in (tmp_path / "decisions.csv").read_text(encoding="utf-8")
+    assert "'-store_100_" not in csv.read_text(encoding="utf-8")
