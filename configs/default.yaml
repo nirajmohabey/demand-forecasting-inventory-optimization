@@ -34,7 +34,7 @@ decision:
   unit_holding_cost_per_week: 0.15
   unit_stockout_cost: 8.0
   starting_inventory_units: 120
-  default_order_quantity: null  # null = order up to target from ROP logic
+  default_order_quantity: null  # null = 2 × nominal lead time × pre-test weekly mean (minimum 1)
 
 # Scenarios re-run the same policy comparison under longer replenishment delays.
 lead_time:

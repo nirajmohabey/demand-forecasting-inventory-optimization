@@ -24,19 +24,19 @@ def summarize_impact(
         tr = float(treatment.get(k, 0))
         out["delta"][k] = tr - b
         out["delta"][f"{k}_pct_vs_baseline"] = (
-            (tr - b) / b * 100.0 if b != 0 else (0.0 if tr == 0 else float("inf"))
+            (tr - b) / b * 100.0 if b != 0 else (0.0 if tr == 0 else None)
         )
     bs = float(baseline.get("mean_service_level", 0))
     ts = float(treatment.get("mean_service_level", 0))
     out["delta"]["mean_service_level_pp"] = (ts - bs) * 100.0
+    units = float(baseline.get("total_stockout_units", 0))
+    other = float(treatment.get("total_stockout_units", 0))
     out["delta"]["stockout_units_reduction_pct"] = (
-        (float(baseline.get("total_stockout_units", 0)) - float(treatment.get("total_stockout_units", 0)))
-        / float(baseline.get("total_stockout_units", 0) or 1)
-        * 100.0
+        (units - other) / units * 100 if units else (0.0 if other == 0 else None)
     )
     return out
 
 
 def write_json(path: Path, obj: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(obj, indent=2), encoding="utf-8")
+    path.write_text(json.dumps(obj, indent=2, allow_nan=False), encoding="utf-8")

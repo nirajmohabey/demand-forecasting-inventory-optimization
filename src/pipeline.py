@@ -11,6 +11,7 @@ import pandas as pd
 from decision.impact import summarize_impact, write_json
 from decision.policy import reorder_point
 from decision.simulation import (
+    fixed_lot,
     iter_test_weekly_actuals,
     simulation_costs,
     simulate_inventory,
@@ -36,10 +37,11 @@ def _ensure_demo_data(csv_path: Path) -> None:
 
 def run_pipeline(config_path: str | Path | None = None) -> dict[str, Any]:
     cfg = load_config(config_path)
-    root: Path = cfg["_project_root"]
     np.random.seed(int(cfg["project"]["random_seed"]))
 
     raw = Path(cfg["data"]["raw_csv"])
+    if not raw.exists() and raw != cfg["_project_root"] / "data/raw/demand_weekly.csv":
+        raise FileNotFoundError(raw)
     _ensure_demo_data(raw)
 
     df = load_demand_csv(
@@ -71,20 +73,6 @@ def run_pipeline(config_path: str | Path | None = None) -> dict[str, Any]:
     step = int(fc_cfg["cv_step_size"])
     season = int(fc_cfg["season_length"])
 
-    cv_df = run_cross_validation(
-        trainval,
-        freq=freq,
-        horizon=horizon,
-        n_windows=n_win,
-        step_size=step,
-        season_length=season,
-        n_jobs=1,
-    )
-    metrics = compare_models(cv_df, "y", model_names())
-    metrics_path = Path(cfg["output"]["metrics_path"])
-    metrics_path.parent.mkdir(parents=True, exist_ok=True)
-    write_report(metrics, metrics_path)
-
     dec = cfg["decision"]
     z = float(dec["service_level_z"])
     h_cost = float(dec["unit_holding_cost_per_week"])
@@ -98,18 +86,45 @@ def run_pipeline(config_path: str | Path | None = None) -> dict[str, Any]:
     max_tw = cfg["simulation"].get("max_test_weeks")
     max_tw = int(max_tw) if max_tw is not None else None
 
+    forecast_weeks = max(horizon, lt_nom, *(int(x) for x in scenarios.values()))
+    stage = "cross_validation"
     try:
-        fc_mstl = fit_forecast_mstl_only(
-            trainval, freq=freq, horizon=max(horizon, lt_nom), season_length=season
+        cv_df = run_cross_validation(
+            trainval, freq=freq, horizon=horizon, n_windows=n_win,
+            step_size=step, season_length=season, n_jobs=1,
         )
-        # StatsForecast 1.x returns the series ID as the index by default.
+        if cv_df.empty or not np.isfinite(cv_df[model_names()].to_numpy()).all():
+            raise ValueError("Incomplete cross-validation predictions")
+        metrics = compare_models(cv_df, "y", model_names())
+        stage = "mstl_forecast"
+        fc_mstl = fit_forecast_mstl_only(
+            trainval, freq=freq, horizon=forecast_weeks, season_length=season
+        )
         if fc_mstl.index.name == "unique_id" and "unique_id" not in fc_mstl:
             fc_mstl = fc_mstl.reset_index()
-    except Exception:
-        fc_mstl = None
+        fc_mstl = fc_mstl.sort_values(["unique_id", "ds"])
+        if fc_mstl.duplicated(["unique_id", "ds"]).any():
+            raise ValueError("Duplicate forecast dates")
+        lots = {}
+        for uid in test["unique_id"].unique():
+            history = trainval.loc[trainval["unique_id"] == uid, "y"]
+            if len(history) < 2:
+                raise ValueError(f"Insufficient history for {uid}")
+            predicted = fc_mstl.loc[fc_mstl["unique_id"] == uid, "MSTL"]
+            if len(predicted) != forecast_weeks or not np.isfinite(predicted).all():
+                raise ValueError(f"Missing or invalid MSTL forecast for {uid}")
+            lots[uid] = fixed_lot(history, lt_nom, order_qty)
+    except Exception as exc:
+        failure = {"status": "failed", "stage": stage, "error": str(exc)}
+        for key in ("impact_path", "simulation_path"):
+            write_json(Path(cfg["output"][key]), failure)
+        raise RuntimeError(f"{stage} failed: {exc}") from exc
 
+    metrics_path = Path(cfg["output"]["metrics_path"])
+    metrics_path.parent.mkdir(parents=True, exist_ok=True)
+    write_report(metrics, metrics_path)
     decision_rows = []
-    sim_summary: dict[str, Any] = {"scenarios": {}, "split": {"train_end": str(t1), "val_end": str(t2)}}
+    sim_summary: dict[str, Any] = {"status": "complete", "scenarios": {}, "split": {"train_end": str(t1), "val_end": str(t2)}}
 
     baseline_agg = {
         "total_holding_cost": 0.0,
@@ -134,14 +149,8 @@ def run_pipeline(config_path: str | Path | None = None) -> dict[str, Any]:
         mu_ha = float(y_hist.mean())
         sig = float(y_hist.std(ddof=1)) if len(y_hist) > 1 else 0.0
 
-        if fc_mstl is not None:
-            mrow = fc_mstl[fc_mstl["unique_id"] == uid].head(max(horizon, lt_nom))
-            if len(mrow) == 0:
-                mu_mstl = mu_ha
-            else:
-                mu_mstl = float(mrow["MSTL"].mean())
-        else:
-            mu_mstl = mu_ha
+        mrow = fc_mstl[fc_mstl["unique_id"] == uid].head(max(horizon, lt_nom))
+        mu_mstl = float(mrow["MSTL"].mean())
 
         rop_ha = reorder_point(mu_ha, lt_nom, sig, z)
         rop_mstl = reorder_point(mu_mstl, lt_nom, sig, z)
@@ -154,6 +163,7 @@ def run_pipeline(config_path: str | Path | None = None) -> dict[str, Any]:
                 "rop_historic_avg": rop_ha,
                 "rop_mstl": rop_mstl,
                 "lead_time_weeks_nominal": lt_nom,
+                "order_quantity": lots[uid],
             }
         )
 
@@ -164,7 +174,7 @@ def run_pipeline(config_path: str | Path | None = None) -> dict[str, Any]:
             lt_nom,
             h_cost,
             s_cost,
-            order_qty,
+            lots[uid],
         )
         res_t = simulate_inventory(
             y_test,
@@ -173,7 +183,7 @@ def run_pipeline(config_path: str | Path | None = None) -> dict[str, Any]:
             lt_nom,
             h_cost,
             s_cost,
-            order_qty,
+            lots[uid],
         )
         cb = simulation_costs(res_b, h_cost, s_cost)
         ct = simulation_costs(res_t, h_cost, s_cost)
@@ -199,15 +209,12 @@ def run_pipeline(config_path: str | Path | None = None) -> dict[str, Any]:
             y_hist = hist["y"].astype(float)
             mu_ha = float(y_hist.mean())
             sig = float(y_hist.std(ddof=1)) if len(y_hist) > 1 else 0.0
-            if fc_mstl is not None:
-                mrow = fc_mstl[fc_mstl["unique_id"] == uid].head(max(horizon, L))
-                mu_mstl = float(mrow["MSTL"].mean()) if len(mrow) else mu_ha
-            else:
-                mu_mstl = mu_ha
+            mrow = fc_mstl[fc_mstl["unique_id"] == uid].head(max(horizon, L))
+            mu_mstl = float(mrow["MSTL"].mean())
             rb = reorder_point(mu_ha, L, sig, z)
             rt = reorder_point(mu_mstl, L, sig, z)
-            sb = simulate_inventory(y_test, rb, start_inv, L, h_cost, s_cost, order_qty)
-            st = simulate_inventory(y_test, rt, start_inv, L, h_cost, s_cost, order_qty)
+            sb = simulate_inventory(y_test, rb, start_inv, L, h_cost, s_cost, lots[uid])
+            st = simulate_inventory(y_test, rt, start_inv, L, h_cost, s_cost, lots[uid])
             xb = simulation_costs(sb, h_cost, s_cost)
             xt = simulation_costs(st, h_cost, s_cost)
             sc_b["holding"] += xb["holding_cost"]
@@ -234,6 +241,7 @@ def run_pipeline(config_path: str | Path | None = None) -> dict[str, Any]:
     treat_agg["mean_service_level"] = float(np.mean(treat_agg["mean_service_level"] or [0]))
 
     decisions_path = Path(cfg["output"]["decisions_path"])
+    decisions_path.parent.mkdir(parents=True, exist_ok=True)
     write_report(pd.DataFrame(decision_rows), decisions_path)
 
     impact = summarize_impact(

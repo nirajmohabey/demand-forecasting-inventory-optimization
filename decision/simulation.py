@@ -5,6 +5,7 @@ Uses lost sales; reorder uses inventory position = on-hand + on-order.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from numbers import Integral, Real
 
 import numpy as np
 import pandas as pd
@@ -17,6 +18,46 @@ class SimResult:
     total_holding_units_weeks: float
     n_stockout_weeks: int
     service_level: float
+    orders: tuple[float, ...] = ()  # Units ordered at the end of each week.
+
+
+def _demand(values: np.ndarray) -> np.ndarray:
+    d = np.asarray(values, dtype=float)
+    if d.ndim != 1 or not np.isfinite(d).all() or (d < 0).any():
+        raise ValueError("Demand must be a one-dimensional series of finite nonnegative values")
+    return d
+
+
+def _lead_time(weeks: int) -> int:
+    if isinstance(weeks, bool) or not isinstance(weeks, Integral) or weeks < 1:
+        raise ValueError("lead_time_weeks must be a positive integer")
+    return int(weeks)
+
+
+def _validate_nonnegative(**values: float) -> None:
+    for name, value in values.items():
+        if isinstance(value, bool) or not isinstance(value, Real) or not np.isfinite(value) or value < 0:
+            raise ValueError(f"{name} must be finite and nonnegative")
+
+
+def _lot(quantity: float | None) -> float:
+    if quantity is None or quantity == 0:
+        raise ValueError("Provide a positive order_qty determined before simulation")
+    _validate_nonnegative(order_qty=quantity)
+    return float(quantity)
+
+
+def fixed_lot(
+    history: np.ndarray, lead_time_weeks: int, order_qty: float | None = None
+) -> float:
+    """Size one lot from pre-simulation observations or a configured quantity."""
+    weeks = _lead_time(lead_time_weeks)
+    observed = _demand(history)
+    if order_qty is not None:
+        return _lot(order_qty)
+    if not observed.size:
+        raise ValueError("Provide demand history or an explicit order_qty")
+    return _lot(max(float(observed.mean()) * 2 * weeks, 1.0))
 
 
 def simulate_inventory(
@@ -32,22 +73,20 @@ def simulate_inventory(
     Week-by-week state: receive pipeline arrivals, fulfill demand (lost sales),
     then if inventory position is below ROP, place a fixed lot arriving after L weeks.
 
-    unit_*_cost are only used upstream in simulation_costs(); kept here for a
-    stable signature and future extensions.
+    Set order_qty via fixed_lot before the first simulated week. Cost rates
+    are validated here and applied separately by simulation_costs().
     """
-    d = np.asarray(demand_series, dtype=float)
+    d = _demand(demand_series)
+    lt = _lead_time(lead_time_weeks)
+    _validate_nonnegative(
+        rop=rop, starting_inventory=starting_inventory,
+        unit_holding_cost=unit_holding_cost, unit_stockout_cost=unit_stockout_cost,
+    )
     n = len(d)
-    if n == 0:
+    if n == 0 and order_qty is None:
         return SimResult(0, 0.0, 0.0, 0, 1.0)
-
-    mu = float(np.nanmean(d))
-    if not np.isfinite(mu):
-        mu = 0.0
-    lt = int(max(lead_time_weeks, 1))
-    if order_qty is None:
-        lot = max(mu * lt * 2.0, max(rop * 0.5, 1.0))
-    else:
-        lot = float(order_qty)
+    lot = _lot(order_qty)
+    orders = [0.0] * n
 
     on_hand = float(starting_inventory)
     pipeline: dict[int, float] = {}
@@ -55,25 +94,25 @@ def simulate_inventory(
     holding_units_weeks = 0.0
     stockout_weeks = 0
     fulfilled_total = 0.0
-    demand_total = float(np.nansum(d))
+    demand_total = float(d.sum())
 
     for t in range(n):
         on_hand += pipeline.pop(t, 0.0)
-        dem = float(d[t]) if np.isfinite(d[t]) else 0.0
-        inv_pos_pre = max(on_hand, 0.0)
-        ship = min(inv_pos_pre, dem)
+        dem = float(d[t])
+        ship = min(on_hand, dem)
         fulfilled_total += ship
         if dem > ship:
             stockout_units += dem - ship
             stockout_weeks += 1
-        on_hand = inv_pos_pre - ship
+        on_hand -= ship
 
         ip = on_hand + sum(pipeline.values())
         if ip < rop:
+            orders[t] = lot
             arr = t + lt
             pipeline[arr] = pipeline.get(arr, 0.0) + lot
 
-        holding_units_weeks += max(on_hand, 0.0)
+        holding_units_weeks += on_hand
 
     sl = fulfilled_total / demand_total if demand_total > 0 else 1.0
     return SimResult(
@@ -82,6 +121,7 @@ def simulate_inventory(
         total_holding_units_weeks=holding_units_weeks,
         n_stockout_weeks=stockout_weeks,
         service_level=float(sl),
+        orders=tuple(orders),
     )
 
 
@@ -90,6 +130,7 @@ def simulation_costs(
     unit_holding_cost: float,
     unit_stockout_cost: float,
 ) -> dict[str, float]:
+    _validate_nonnegative(unit_holding_cost=unit_holding_cost, unit_stockout_cost=unit_stockout_cost)
     hold_cost = res.total_holding_units_weeks * unit_holding_cost
     so_cost = res.total_stockout_units * unit_stockout_cost
     return {

@@ -1,6 +1,7 @@
 """Load demand CSV and build train / validation / test splits."""
 from __future__ import annotations
 
+import numpy as np
 import pandas as pd
 
 
@@ -26,7 +27,9 @@ def load_demand_csv(
     )
     out["ds"] = pd.to_datetime(out["ds"])
     out["y"] = pd.to_numeric(out["y"], errors="coerce")
-    out = out.dropna(subset=["y"])
+    if (out.isna().any().any() or out["unique_id"].str.strip().eq("").any()
+            or not np.isfinite(out["y"]).all() or out["y"].lt(0).any()):
+        raise ValueError("Every row requires an ID, date and finite nonnegative demand")
     dup = out.groupby(["unique_id", "ds"]).size()
     dup = dup[dup > 1]
     if len(dup):
@@ -50,21 +53,24 @@ def temporal_split(
     if len(dates) < 8:
         raise ValueError("Not enough distinct dates for train/val/test split")
 
+    if bool(train_end_date) != bool(val_end_date):
+        raise ValueError("Specify both end dates or neither")
     if train_end_date and val_end_date:
         t1 = pd.Timestamp(train_end_date)
         t2 = pd.Timestamp(val_end_date)
     else:
-        n = len(dates)
-        i1 = max(1, int(train_frac * n) - 1)
-        i2 = max(i1 + 1, int((train_frac + val_frac) * n) - 1)
-        i1 = min(i1, n - 3)
-        i2 = min(i2, n - 2)
-        t1 = pd.Timestamp(dates[i1])
-        t2 = pd.Timestamp(dates[i2])
+        if not (0 < train_frac < train_frac + val_frac < 1):
+            raise ValueError("Split fractions must leave three positive windows")
+        first = int(train_frac * len(dates))
+        second = int((train_frac + val_frac) * len(dates))
+        t1 = pd.Timestamp(dates[first - 1])
+        t2 = pd.Timestamp(dates[second - 1])
 
-    train = df[df["ds"] < t1].copy()
-    val = df[(df["ds"] >= t1) & (df["ds"] < t2)].copy()
-    test = df[df["ds"] >= t2].copy()
+    train = df[df["ds"] <= t1].copy()
+    val = df[(df["ds"] > t1) & (df["ds"] <= t2)].copy()
+    test = df[df["ds"] > t2].copy()
+    if train.empty or val.empty or test.empty:
+        raise ValueError("Split dates must leave nonempty training, validation and test periods")
     return train, val, test, t1, t2
 
 

@@ -13,11 +13,11 @@ After `python -m src.cli`, open `data/processed/business_impact.json`. You will 
 | Lens | What it answers |
 |------|------------------|
 | **Stockout exposure** | Total **stockout units** and **stockout cost** under each policy |
-| **Working capital / storage** | **Holding cost** proxy (average on-hand × weekly carrying rate) |
+| **Working capital / storage** | **Holding cost** proxy (sum of end-of-week inventory × weekly carrying rate) |
 | **Service** | **Fill rate** = demand fulfilled from on-hand ÷ total demand |
 | **Stress** | Same comparison under **longer lead times** in `simulation_summary.json` |
 
-**Illustrative run (bundled demo data):** MSTL beat simpler models on **forecast error**, but the **MSTL-informed reorder policy** did not beat the **historic-mean policy** on **total simulated cost** on that path—about **+0.9%** total inventory cost vs baseline, with **~0.03 pp** lower mean service level. That mismatch is the point (see **Key insight** below).
+With the default 12-series synthetic example and StatsForecast 1.7.8, the MSTL policy cost 3.87% less and mean service fell 0.48 percentage points. Lower carrying cost offset higher stockout cost. The historical mean had the lowest rolling forecast error. These figures describe one simulation.
 
 ---
 
@@ -27,9 +27,9 @@ Models are compared on **train + validation** with the **same** rolling-origin C
 
 | Model | MAE | SMAPE (%) | Bias |
 |-------|-----|-----------|------|
-| **MSTL** | ~6.05 | ~11.4 | ~0.15 |
-| **HistoricAverage** | ~6.32 | ~12.0 | ~0.48 |
-| **SeasonalNaive** | ~10.45 | ~19.5 | ~2.14 |
+| **MSTL** | 8.84 | 16.88 | 0.87 |
+| **HistoricAverage** | 6.48 | 12.38 | 0.85 |
+| **SeasonalNaive** | 10.45 | 19.58 | 2.25 |
 
 *(Figures from demo data; your `metrics_comparison.csv` is source of truth after each run.)*
 
@@ -72,7 +72,9 @@ Plain-text equivalent:
 
 **Better forecasts do not automatically yield better business outcomes.**
 
-Here, **μ** for the reorder point comes from either **historical average demand** (baseline) or **MSTL point forecasts** (treatment). **Safety stock** still uses **historical weekly σ** for both—so the system isolates “better **mean** estimate” without joint **decision optimization** (lot size, (s,S), risk measure, service target, etc.). On the demo path, a slightly different **μ** shifted **ROP** and **order timing** enough that **total cost moved the wrong way** despite lower **MAE**.
+Each series gets a fixed lot before simulation. With no configured quantity, the lot is twice the nominal lead time times mean weekly demand from training and validation, with a minimum of one unit. Both policies and all lead-time scenarios use that same lot. See `order_quantity` in `inventory_decisions.csv`. The reorder point varies by policy. Inventory uses actual demand only as each test week arrives.
+
+Training and validation end dates are inclusive. The default split uses 84 training weeks, 18 validation weeks and 18 test weeks. For failed cross-validation or missing, invalid or duplicate MSTL forecasts, the CLI exits with an error and writes a failed status to the impact and simulation JSON files. Check those before using CSVs from a prior run. A null percentage means the baseline was zero.
 
 **What that demonstrates:** production-grade impact requires **forecasting + decision design + evaluation on the operating metric**, not leaderboard accuracy alone.
 
@@ -109,7 +111,7 @@ python -m src.cli
 # equivalent: python -m src   |   python experiments/run_end_to_end.py
 ```
 
-- Input: `data/raw/demand_weekly.csv` (see `data/raw/README.md`). Missing file → **demo data** is generated.
+- Input: `data/raw/demand_weekly.csv` (see `data/raw/README.md`). Only the default missing file triggers demo generation. A missing custom path is an error.
 - Config: `configs/default.yaml` (splits, horizon, CV, costs, lead times, **z**).
 - Tests: `pip install pytest && pytest -q`
 - In decision and metric CSVs, a leading apostrophe marks text that begins with a spreadsheet operator, whitespace or control character. Source identifiers and numeric values remain unchanged during forecasting.
