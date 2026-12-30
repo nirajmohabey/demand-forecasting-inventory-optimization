@@ -17,7 +17,9 @@ After `python -m src.cli`, open `data/processed/business_impact.json`. You will 
 | **Service** | **Fill rate** = demand fulfilled from on-hand ÷ total demand |
 | **Stress** | Same comparison under **longer lead times** in `simulation_summary.json` |
 
-With the default 12-series synthetic example and StatsForecast 1.7.8, the MSTL policy cost 3.87% less and mean service fell 0.48 percentage points. Lower carrying cost offset higher stockout cost. The historical mean had the lowest rolling forecast error. These figures describe one simulation.
+With the default 12-series synthetic example, the MSTL policy costs **3.57% more** than the historical mean, at the same service level (99.1%). The historical mean also has the lowest rolling forecast error, so MSTL needs more safety stock. These figures describe one simulation.
+
+An earlier version reported MSTL as 3.87% cheaper. It gave both policies the same safety stock, taken from the spread of demand, which hid that MSTL's forecasts were less accurate. It also kept one forecast for the whole test period.
 
 ---
 
@@ -70,9 +72,9 @@ Plain-text equivalent:
 
 ## Key insight (read this)
 
-**Better forecasts do not automatically yield better business outcomes.**
+**A forecast is worth its error, not its sophistication.** Safety stock pays for what the forecast gets wrong, so a more complex model with a larger error costs more to run.
 
-Each series gets a fixed lot before simulation. With no configured quantity, the lot is twice the nominal lead time times mean weekly demand from training and validation, with a minimum of one unit. Both policies and all lead-time scenarios use that same lot. See `order_quantity` in `inventory_decisions.csv`. The reorder point varies by policy. Inventory uses actual demand only as each test week arrives.
+Each series gets a fixed lot before simulation. With no configured quantity, the lot is twice the nominal lead time times mean weekly demand from training and validation, with a minimum of one unit. Both policies and all lead-time scenarios use that same lot. See `order_quantity` in `inventory_decisions.csv`. The reorder point varies by policy and is refreshed at the end of every test week, from demand known by then. Inventory uses actual demand only as each test week arrives.
 
 Training and validation end dates are inclusive. The default split uses 84 training weeks, 18 validation weeks and 18 test weeks. For failed cross-validation or missing, invalid or duplicate MSTL forecasts, the CLI exits with an error and writes a failed status to the impact and simulation JSON files. Check those before using CSVs from a prior run. A null percentage means the baseline was zero.
 
@@ -84,9 +86,10 @@ Training and validation end dates are inclusive. The default split uses 84 train
 
 | Dimension | Baseline | Treatment |
 |-----------|----------|-----------|
-| **Demand forecast for μ** | Historic average over history | Mean of MSTL multi-step forecasts |
-| **Safety stock σ** | Historical weekly std (both) | Same |
-| **Reorder rule** | ROP = μ×L + z·σ·√L | Same formula, different μ |
+| **Demand forecast for μ** | Historic average of all weeks so far | Mean MSTL forecast for the lead-time weeks |
+| **Safety stock σ** | Its own forecast error (RMSE in cross-validation) | Its own forecast error |
+| **Refresh** | Every week | Every week |
+| **Reorder rule** | ROP = μ×L + z·σ·√L | Same formula, different μ and σ |
 | **Simulation** | Same test demand, same costs, same starting inventory | Same |
 
 **SeasonalNaive** and **HistoricAverage** appear in the **forecast** table; the **policy A/B** in `business_impact.json` is **HistoricAverage-μ vs MSTL-μ** to keep the story sharp.

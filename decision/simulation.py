@@ -62,7 +62,7 @@ def fixed_lot(
 
 def simulate_inventory(
     demand_series: np.ndarray,
-    rop: float,
+    rop: float | np.ndarray,
     starting_inventory: float,
     lead_time_weeks: int,
     unit_holding_cost: float,
@@ -72,6 +72,8 @@ def simulate_inventory(
     """
     Week-by-week state: receive pipeline arrivals, fulfill demand (lost sales),
     then if inventory position is below ROP, place a fixed lot arriving after L weeks.
+    ``rop`` is one value, or one per week when the forecast is refreshed. Week t's value
+    is used after week t's demand is known.
 
     Set order_qty via fixed_lot before the first simulated week. Cost rates
     are validated here and applied separately by simulation_costs().
@@ -79,10 +81,16 @@ def simulate_inventory(
     d = _demand(demand_series)
     lt = _lead_time(lead_time_weeks)
     _validate_nonnegative(
-        rop=rop, starting_inventory=starting_inventory,
+        starting_inventory=starting_inventory,
         unit_holding_cost=unit_holding_cost, unit_stockout_cost=unit_stockout_cost,
     )
     n = len(d)
+    levels = np.asarray(rop, dtype=float)
+    if levels.ndim > 1 or not np.isfinite(levels).all() or (levels < 0).any():
+        raise ValueError("rop must be finite and nonnegative")
+    if levels.ndim == 1 and len(levels) != n:
+        raise ValueError("rop needs one value per week")
+    levels = np.broadcast_to(levels, (n,))
     if n == 0 and order_qty is None:
         return SimResult(0, 0.0, 0.0, 0, 1.0)
     lot = _lot(order_qty)
@@ -107,7 +115,7 @@ def simulate_inventory(
         on_hand -= ship
 
         ip = on_hand + sum(pipeline.values())
-        if ip < rop:
+        if ip < levels[t]:
             orders[t] = lot
             arr = t + lt
             pipeline[arr] = pipeline.get(arr, 0.0) + lot
