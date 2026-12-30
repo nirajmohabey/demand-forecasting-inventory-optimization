@@ -9,10 +9,9 @@ import numpy as np
 import pandas as pd
 
 from decision.impact import summarize_impact, write_json
-from decision.policy import reorder_point
+from decision.policy import forecast_error_spread, reorder_point
 from decision.simulation import (
     fixed_lot,
-    iter_test_weekly_actuals,
     simulation_costs,
     simulate_inventory,
 )
@@ -33,6 +32,76 @@ def _ensure_demo_data(csv_path: Path) -> None:
     from experiments.generate_demo_data import write_demo_demand_csv
 
     write_demo_demand_csv(csv_path)
+
+
+BASELINE, MSTL = "HistoricAverage", "MSTL"
+
+
+def _forecast_mstl(history: pd.DataFrame, **settings: Any) -> dict[str, np.ndarray]:
+    """Return each series' MSTL forecast in date order, or raise when one is missing or invalid."""
+    rows = fit_forecast_mstl_only(history, **settings)
+    if rows.index.name == "unique_id" and "unique_id" not in rows:
+        rows = rows.reset_index()
+    rows = rows.sort_values(["unique_id", "ds"])
+    if rows.duplicated(["unique_id", "ds"]).any():
+        raise ValueError("Duplicate forecast dates")
+    forecasts = {uid: part["MSTL"].to_numpy(dtype=float) for uid, part in rows.groupby("unique_id")}
+    for uid in history["unique_id"].unique():
+        values = forecasts.get(uid, np.array([]))
+        if len(values) != settings["horizon"] or not np.isfinite(values).all():
+            raise ValueError(f"Missing or invalid MSTL forecast for {uid}")
+    return forecasts
+
+
+def _weekly_means(
+    trainval: pd.DataFrame, test: pd.DataFrame, lead_times: list[int], **settings: Any
+) -> dict[tuple[str, int, str], np.ndarray]:
+    """
+    Expected weekly demand over the lead time, refreshed at the end of every test week.
+
+    Week t's value uses the demand of week t and before. Both policies get the same data.
+    The key is (policy, lead time, series), and the value has one entry per test week.
+    """
+    rows = pd.concat([trainval, test], ignore_index=True).sort_values(["unique_id", "ds"])
+    means: dict[tuple[str, int, str], list[float]] = {}
+    for week in sorted(test["ds"].unique()):
+        known = rows[rows["ds"] <= week]
+        forecasts = _forecast_mstl(known, horizon=max(lead_times), **settings)
+        average = known.groupby("unique_id")["y"].mean()
+        for uid in test.loc[test["ds"] == week, "unique_id"]:
+            for lead in lead_times:
+                means.setdefault((BASELINE, lead, uid), []).append(float(average[uid]))
+                means.setdefault((MSTL, lead, uid), []).append(max(0.0, float(forecasts[uid][:lead].mean())))
+    return {key: np.array(values) for key, values in means.items()}
+
+
+def _simulate_policy(
+    policy: str,
+    lead: int,
+    demand: dict[str, np.ndarray],
+    means: dict[tuple[str, int, str], np.ndarray],
+    spread: dict[tuple[str, str], float],
+    lots: dict[str, float],
+    *,
+    z: float,
+    start_inv: float,
+    h_cost: float,
+    s_cost: float,
+) -> tuple[dict[str, float], dict[str, np.ndarray]]:
+    """Run one policy over every series. Return its totals and its weekly reorder points."""
+    totals = {"total_holding_cost": 0.0, "total_stockout_cost": 0.0, "total_inventory_cost": 0.0, "total_stockout_units": 0.0}
+    service, levels = [], {}
+    for uid, y_test in demand.items():
+        levels[uid] = np.array([reorder_point(mu, lead, spread[policy, uid], z) for mu in means[policy, lead, uid]])
+        result = simulate_inventory(y_test, levels[uid], start_inv, lead, h_cost, s_cost, lots[uid])
+        costs = simulation_costs(result, h_cost, s_cost)
+        totals["total_holding_cost"] += costs["holding_cost"]
+        totals["total_stockout_cost"] += costs["stockout_cost"]
+        totals["total_inventory_cost"] += costs["total_cost"]
+        totals["total_stockout_units"] += result.total_stockout_units
+        service.append(result.service_level)
+    totals["mean_service_level"] = float(np.mean(service))
+    return totals, levels
 
 
 def run_pipeline(config_path: str | Path | None = None) -> dict[str, Any]:
@@ -86,7 +155,13 @@ def run_pipeline(config_path: str | Path | None = None) -> dict[str, Any]:
     max_tw = cfg["simulation"].get("max_test_weeks")
     max_tw = int(max_tw) if max_tw is not None else None
 
-    forecast_weeks = max(horizon, lt_nom, *(int(x) for x in scenarios.values()))
+    lead_times = sorted({lt_nom, *(int(weeks) for weeks in scenarios.values())})
+    test = test.sort_values(["unique_id", "ds"])
+    if max_tw is not None:
+        test_used = test.groupby("unique_id", sort=False).head(max_tw)
+    else:
+        test_used = test
+    demand = {uid: part["y"].to_numpy(dtype=float) for uid, part in test_used.groupby("unique_id", sort=False)}
     stage = "cross_validation"
     try:
         cv_df = run_cross_validation(
@@ -95,25 +170,20 @@ def run_pipeline(config_path: str | Path | None = None) -> dict[str, Any]:
         )
         if cv_df.empty or not np.isfinite(cv_df[model_names()].to_numpy()).all():
             raise ValueError("Incomplete cross-validation predictions")
+        if cv_df.index.name == "unique_id" and "unique_id" not in cv_df:
+            cv_df = cv_df.reset_index()
         metrics = compare_models(cv_df, "y", model_names())
         stage = "mstl_forecast"
-        fc_mstl = fit_forecast_mstl_only(
-            trainval, freq=freq, horizon=forecast_weeks, season_length=season
-        )
-        if fc_mstl.index.name == "unique_id" and "unique_id" not in fc_mstl:
-            fc_mstl = fc_mstl.reset_index()
-        fc_mstl = fc_mstl.sort_values(["unique_id", "ds"])
-        if fc_mstl.duplicated(["unique_id", "ds"]).any():
-            raise ValueError("Duplicate forecast dates")
-        lots = {}
-        for uid in test["unique_id"].unique():
+        means = _weekly_means(trainval, test_used, lead_times, freq=freq, season_length=season)
+        lots, spread = {}, {}
+        for uid in demand:
             history = trainval.loc[trainval["unique_id"] == uid, "y"]
             if len(history) < 2:
                 raise ValueError(f"Insufficient history for {uid}")
-            predicted = fc_mstl.loc[fc_mstl["unique_id"] == uid, "MSTL"]
-            if len(predicted) != forecast_weeks or not np.isfinite(predicted).all():
-                raise ValueError(f"Missing or invalid MSTL forecast for {uid}")
             lots[uid] = fixed_lot(history, lt_nom, order_qty)
+            errors = cv_df[cv_df["unique_id"] == uid]
+            for policy in (BASELINE, MSTL):
+                spread[policy, uid] = forecast_error_spread(errors["y"], errors[policy])
     except Exception as exc:
         failure = {"status": "failed", "stage": stage, "error": str(exc)}
         for key in ("impact_path", "simulation_path"):
@@ -123,143 +193,52 @@ def run_pipeline(config_path: str | Path | None = None) -> dict[str, Any]:
     metrics_path = Path(cfg["output"]["metrics_path"])
     metrics_path.parent.mkdir(parents=True, exist_ok=True)
     write_report(metrics, metrics_path)
-    decision_rows = []
-    sim_summary: dict[str, Any] = {"status": "complete", "scenarios": {}, "split": {"train_end": str(t1), "val_end": str(t2)}}
-
-    baseline_agg = {
-        "total_holding_cost": 0.0,
-        "total_stockout_cost": 0.0,
-        "total_inventory_cost": 0.0,
-        "total_stockout_units": 0.0,
-        "mean_service_level": [],
+    costs = {"z": z, "start_inv": start_inv, "h_cost": h_cost, "s_cost": s_cost}
+    simulated = {
+        (policy, lead): _simulate_policy(policy, lead, demand, means, spread, lots, **costs)
+        for policy in (BASELINE, MSTL)
+        for lead in lead_times
     }
-    treat_agg = {
-        "total_holding_cost": 0.0,
-        "total_stockout_cost": 0.0,
-        "total_inventory_cost": 0.0,
-        "total_stockout_units": 0.0,
-        "mean_service_level": [],
-    }
+    baseline, baseline_rop = simulated[BASELINE, lt_nom]
+    treatment, treatment_rop = simulated[MSTL, lt_nom]
 
-    for uid, y_test in iter_test_weekly_actuals(test, max_tw):
-        hist = trainval[trainval["unique_id"] == uid]
-        if len(hist) < 2:
-            continue
-        y_hist = hist["y"].astype(float)
-        mu_ha = float(y_hist.mean())
-        sig = float(y_hist.std(ddof=1)) if len(y_hist) > 1 else 0.0
-
-        mrow = fc_mstl[fc_mstl["unique_id"] == uid].head(max(horizon, lt_nom))
-        mu_mstl = float(mrow["MSTL"].mean())
-
-        rop_ha = reorder_point(mu_ha, lt_nom, sig, z)
-        rop_mstl = reorder_point(mu_mstl, lt_nom, sig, z)
-        decision_rows.append(
-            {
-                "unique_id": uid,
-                "mu_historic_avg": mu_ha,
-                "mu_mstl": mu_mstl,
-                "sigma_weekly_hist": sig,
-                "rop_historic_avg": rop_ha,
-                "rop_mstl": rop_mstl,
-                "lead_time_weeks_nominal": lt_nom,
-                "order_quantity": lots[uid],
-            }
-        )
-
-        res_b = simulate_inventory(
-            y_test,
-            rop_ha,
-            start_inv,
-            lt_nom,
-            h_cost,
-            s_cost,
-            lots[uid],
-        )
-        res_t = simulate_inventory(
-            y_test,
-            rop_mstl,
-            start_inv,
-            lt_nom,
-            h_cost,
-            s_cost,
-            lots[uid],
-        )
-        cb = simulation_costs(res_b, h_cost, s_cost)
-        ct = simulation_costs(res_t, h_cost, s_cost)
-        baseline_agg["total_holding_cost"] += cb["holding_cost"]
-        baseline_agg["total_stockout_cost"] += cb["stockout_cost"]
-        baseline_agg["total_inventory_cost"] += cb["total_cost"]
-        baseline_agg["total_stockout_units"] += res_b.total_stockout_units
-        baseline_agg["mean_service_level"].append(res_b.service_level)
-        treat_agg["total_holding_cost"] += ct["holding_cost"]
-        treat_agg["total_stockout_cost"] += ct["stockout_cost"]
-        treat_agg["total_inventory_cost"] += ct["total_cost"]
-        treat_agg["total_stockout_units"] += res_t.total_stockout_units
-        treat_agg["mean_service_level"].append(res_t.service_level)
-
-    for name, L in scenarios.items():
-        L = int(L)
-        sc_b = {"holding": 0.0, "stockout": 0.0, "service": []}
-        sc_t = {"holding": 0.0, "stockout": 0.0, "service": []}
-        for uid, y_test in iter_test_weekly_actuals(test, max_tw):
-            hist = trainval[trainval["unique_id"] == uid]
-            if len(hist) < 2:
-                continue
-            y_hist = hist["y"].astype(float)
-            mu_ha = float(y_hist.mean())
-            sig = float(y_hist.std(ddof=1)) if len(y_hist) > 1 else 0.0
-            mrow = fc_mstl[fc_mstl["unique_id"] == uid].head(max(horizon, L))
-            mu_mstl = float(mrow["MSTL"].mean())
-            rb = reorder_point(mu_ha, L, sig, z)
-            rt = reorder_point(mu_mstl, L, sig, z)
-            sb = simulate_inventory(y_test, rb, start_inv, L, h_cost, s_cost, lots[uid])
-            st = simulate_inventory(y_test, rt, start_inv, L, h_cost, s_cost, lots[uid])
-            xb = simulation_costs(sb, h_cost, s_cost)
-            xt = simulation_costs(st, h_cost, s_cost)
-            sc_b["holding"] += xb["holding_cost"]
-            sc_b["stockout"] += xb["stockout_cost"]
-            sc_b["service"].append(sb.service_level)
-            sc_t["holding"] += xt["holding_cost"]
-            sc_t["stockout"] += xt["stockout_cost"]
-            sc_t["service"].append(st.service_level)
-        sim_summary["scenarios"][name] = {
-            "lead_time_weeks": L,
-            "baseline": {
-                "total_holding_cost": sc_b["holding"],
-                "total_stockout_cost": sc_b["stockout"],
-                "mean_service_level": float(np.mean(sc_b["service"])) if sc_b["service"] else 0.0,
-            },
-            "mstl_policy": {
-                "total_holding_cost": sc_t["holding"],
-                "total_stockout_cost": sc_t["stockout"],
-                "mean_service_level": float(np.mean(sc_t["service"])) if sc_t["service"] else 0.0,
-            },
+    decision_rows = [
+        {
+            "unique_id": uid,
+            # The first decision, at the end of the first test week. Later weeks refresh it.
+            "mu_historic_avg": means[BASELINE, lt_nom, uid][0],
+            "mu_mstl": means[MSTL, lt_nom, uid][0],
+            "forecast_error_historic_avg": spread[BASELINE, uid],
+            "forecast_error_mstl": spread[MSTL, uid],
+            "rop_historic_avg": baseline_rop[uid][0],
+            "rop_mstl": treatment_rop[uid][0],
+            "mean_rop_historic_avg": float(baseline_rop[uid].mean()),
+            "mean_rop_mstl": float(treatment_rop[uid].mean()),
+            "lead_time_weeks_nominal": lt_nom,
+            "order_quantity": lots[uid],
         }
+        for uid in demand
+    ]
 
-    baseline_agg["mean_service_level"] = float(np.mean(baseline_agg["mean_service_level"] or [0]))
-    treat_agg["mean_service_level"] = float(np.mean(treat_agg["mean_service_level"] or [0]))
+    reported = ("total_holding_cost", "total_stockout_cost", "mean_service_level")
+    sim_summary: dict[str, Any] = {
+        "status": "complete",
+        "scenarios": {
+            name: {
+                "lead_time_weeks": int(weeks),
+                "baseline": {key: simulated[BASELINE, int(weeks)][0][key] for key in reported},
+                "mstl_policy": {key: simulated[MSTL, int(weeks)][0][key] for key in reported},
+            }
+            for name, weeks in scenarios.items()
+        },
+        "split": {"train_end": str(t1), "val_end": str(t2)},
+    }
 
     decisions_path = Path(cfg["output"]["decisions_path"])
     decisions_path.parent.mkdir(parents=True, exist_ok=True)
     write_report(pd.DataFrame(decision_rows), decisions_path)
 
-    impact = summarize_impact(
-        {
-            "total_holding_cost": baseline_agg["total_holding_cost"],
-            "total_stockout_cost": baseline_agg["total_stockout_cost"],
-            "total_inventory_cost": baseline_agg["total_inventory_cost"],
-            "total_stockout_units": baseline_agg["total_stockout_units"],
-            "mean_service_level": baseline_agg["mean_service_level"],
-        },
-        {
-            "total_holding_cost": treat_agg["total_holding_cost"],
-            "total_stockout_cost": treat_agg["total_stockout_cost"],
-            "total_inventory_cost": treat_agg["total_inventory_cost"],
-            "total_stockout_units": treat_agg["total_stockout_units"],
-            "mean_service_level": treat_agg["mean_service_level"],
-        },
-    )
+    impact = summarize_impact(baseline, treatment)
     write_json(Path(cfg["output"]["impact_path"]), impact)
     write_json(Path(cfg["output"]["simulation_path"]), sim_summary)
 

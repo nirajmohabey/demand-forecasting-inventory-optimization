@@ -22,7 +22,7 @@ def config(tmp_path, monkeypatch):
     cfg["data"]["raw_csv"] = str(path)
     monkeypatch.setattr(pipeline, "load_config", lambda _: cfg)
     monkeypatch.setattr(pipeline, "run_cross_validation", lambda *a, **kw: pd.DataFrame({
-        col: [100.0] for col in ("y", *pipeline.model_names())
+        "unique_id": ["A"], **{col: [100.0] for col in ("y", *pipeline.model_names())}
     }))
     return frame, path, cfg
 
@@ -47,14 +47,14 @@ def test_simulated_orders_use_only_pretest_rows(config, monkeypatch):
     monkeypatch.setattr(pipeline, "simulate_inventory", record)
     result = pipeline.run_pipeline()
     assert (result["rows_train"], result["rows_val"], result["rows_test"]) == (56, 12, 12)
-    assert len(calls) == 8 and all(q == 400 for q, _ in calls)
+    assert len(calls) == 6 and all(q == 400 for q, _ in calls)
     frame.loc[79, "UNITS"] = 9999
     frame.to_csv(path, index=False)
     pipeline.run_pipeline()
-    assert calls[:8] == calls[8:]
+    assert calls[:6] == calls[6:]
     cfg["decision"]["default_order_quantity"] = 75
     pipeline.run_pipeline()
-    assert all(q == 75 for q, _ in calls[-8:])
+    assert all(q == 75 for q, _ in calls[-6:])
 
 
 @pytest.mark.parametrize("problem", ["exception", "missing", "invalid", "duplicate", "cv"])
@@ -92,3 +92,39 @@ def test_custom_cutoffs_are_inclusive():
     assert (len(a), len(b), len(c)) == (4,4,2)
     with pytest.raises(ValueError):
         temporal_split(df, .5, .3, "2021-01-08", "2021-01-03")
+
+
+def test_forecast_is_refreshed_weekly_and_never_sees_the_future(config, monkeypatch):
+    frame, _, cfg = config
+    cutoffs = []
+
+    def record(rows, **kw):
+        cutoffs.append(rows.ds.max())
+        return forecast(rows, **kw)
+
+    monkeypatch.setattr(pipeline, "fit_forecast_mstl_only", record)
+    pipeline.run_pipeline()
+    assert cutoffs == list(pd.to_datetime(frame.DATE.iloc[-12:]))
+
+
+def test_safety_stock_follows_each_policys_own_error(config, monkeypatch):
+    _, _, cfg = config
+    monkeypatch.setattr(pipeline, "fit_forecast_mstl_only", forecast)
+    monkeypatch.setattr(pipeline, "run_cross_validation", lambda *a, **kw: pd.DataFrame({
+        "unique_id": ["A", "A"], "y": [100.0, 100.0], "SeasonalNaive": [100.0, 100.0],
+        "HistoricAverage": [100.0, 100.0], "MSTL": [90.0, 110.0],
+    }))
+    pipeline.run_pipeline()
+    row = pd.read_csv(cfg["output"]["decisions_path"]).iloc[0]
+    assert row.forecast_error_historic_avg == 0 and row.rop_historic_avg == 200
+    assert row.forecast_error_mstl == 10
+    assert row.rop_mstl == pytest.approx(90 * 2 + 1.65 * 10 * 2**0.5)
+
+
+def test_weekly_reorder_points():
+    demand = np.array([10.0, 10.0, 10.0])
+    result = pipeline.simulate_inventory(demand, np.array([0.0, 100.0, 0.0]), 50, 1, 1, 1, 5)
+    assert result.orders == (0, 5, 0)
+    for bad in (np.array([1.0]), np.array([1.0, -1.0, 1.0]), np.nan, -1.0):
+        with pytest.raises(ValueError):
+            pipeline.simulate_inventory(demand, bad, 50, 1, 1, 1, 5)
