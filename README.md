@@ -102,7 +102,7 @@ Training and validation end dates are inclusive. The default split uses 84 train
 - **Simplified policy** — single ROP trigger and heuristic lot size; no **joint optimization**, **multi-echelon**, or **MOQ**.
 - **Gaussian safety stock** — teaching-grade; real networks use **empirical** or **quantile** targets.
 - **Batch / offline** — no live API, registry, or monitoring.
-- **Data** — one CSV; **archive/** holds the legacy notebook for reference only.
+- **Data** — one CSV; **archive/** holds the legacy notebook for reference only. Its low forecast errors use statistics of the week being predicted, so do not quote them.
 
 ---
 
